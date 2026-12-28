@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Splice audio editor</title>
+<meta name="claude:search" content="Splice is an audio editor that runs in the browser. Import a sound file, select parts of the waveform to cut, copy, paste, trim, fade or normalize, remove silent gaps automatically, and export as MP3, WAV and other formats. A simple waveform editor similar to Audacity.">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#e9edf0;--panel:#fff;--ink:#17222c;--dim:#5c6b78;--line:#c5ced6;--wave:#1f6f8b;--mark:#f2b705;--cut:#d6455d;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#121b23;--panel:#1b2732;--ink:#e6edf2;--dim:#93a4b3;--line:#34495a;--wave:#66c2dc}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#121b23;--panel:#1b2732;--ink:#e6edf2;--dim:#93a4b3;--line:#34495a;--wave:#66c2dc}
+html{scroll-padding-top:env(safe-area-inset-top,0)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 Barlow,system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:16px}
+header,.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+header{justify-content:space-between}h1{margin:0;font-size:1.7rem}h2{font-size:1.05rem;margin:20px 0 8px}
+button,select,.file{font:600 .95rem Barlow,system-ui,sans-serif;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:9px 13px;cursor:pointer}
+.main{background:var(--mark);border-color:var(--mark);color:#17222c}
+button:disabled{opacity:.4;cursor:default}:focus-visible{outline:3px solid var(--mark);outline-offset:1px}
+input[type=file]{position:absolute;opacity:0;width:1px}.file:focus-within{outline:3px solid var(--ink)}
+canvas{display:block;width:100%;height:220px;background:var(--panel);border-block:6px solid var(--line);touch-action:none;margin-top:12px}
+input[type=range]{width:100%;accent-color:var(--wave)}
+.info{color:var(--dim);margin:6px 0 10px;font-variant-numeric:tabular-nums;min-height:1.4em}
+label{display:grid;gap:2px;flex:1 1 180px;color:var(--dim)}
+</style></head><body><main>
+<header><h1>Splice</h1><label class="file main" style="flex:0;white-space:nowrap;color:#17222c">Import audio<input id="file" type="file"></label></header>
+<canvas id="c" aria-label="Waveform. Drag to select."></canvas>
+<input id="scroll" type="range" min="0" max="1000" value="0" aria-label="Scroll waveform" hidden>
+<div class="info" id="info">Import a file to start. Drag on the waveform to select.</div>
+<div id="tools">
+<div class="row"><button class="main" data-a="play">Play</button><button data-a="all">Select all</button><button data-a="zin">Zoom in</button><button data-a="zout">Zoom out</button><button data-a="undo">Undo</button><button data-a="redo">Redo</button></div>
+<h2>Edit selection</h2>
+<div class="row"><button data-a="cut">Cut</button><button data-a="copy">Copy</button><button data-a="paste">Paste</button><button data-a="del">Delete</button><button data-a="trim">Trim to selection</button><button data-a="mute">Silence</button></div>
+<h2>Effects <small style="color:var(--dim)">(selection, or whole file)</small></h2>
+<div class="row"><button data-a="fin">Fade in</button><button data-a="fout">Fade out</button><button data-a="norm">Normalize</button><button data-a="up">Louder</button><button data-a="down">Quieter</button><button data-a="rev">Reverse</button></div>
+<h2>Auto cut gaps</h2>
+<div class="row">
+<label><span>Silence below <b id="tv"></b> dB</span><input type="range" id="th" min="-60" max="-20" value="-20"></label>
+<label><span>Gaps longer than <b id="mv"></b> s</span><input type="range" id="min" min="0.2" max="3" step="0.1" value="0.2"></label>
+<label><span>Leave <b id="pv"></b> s around sound</span><input type="range" id="pad" min="0" max="0.5" step="0.05" value="0"></label>
+</div>
+<div class="row" style="margin-top:8px"><button data-a="find">Find gaps</button><button class="main" data-a="gaps">Cut gaps</button></div>
+<h2>Export</h2>
+<div class="row"><label><span>File name</span><input id="fname" type="text" placeholder="Name without extension" autocomplete="off" style="font:inherit;padding:8px;background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;min-width:0"></label><button id="clr" aria-label="Clear file name" style="align-self:flex-end">✕</button><select id="fmt" aria-label="Format"></select><button class="main" data-a="export">Export</button></div>
+<div class="row" id="sug" style="margin-top:8px" aria-label="File name suggestions"></div>
+</div>
+<div class="info" id="status" role="status"></div>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/lamejs/1.2.1/lame.min.js"></script>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d');
+let ctx,A=null,name='audio',sel=[0,0],clip=null,undo=[],redo=[],zoom=1,off=0,src=null,t0=0,from=0,gaps=[],busy=false;
+const len=()=>A?A.ch[0].length:0,say=m=>$('status').textContent=m;
+const ac=()=>ctx||(ctx=new(window.AudioContext||window.webkitAudioContext)({sampleRate:44100}));
+const span=()=>len()/zoom,start=()=>off*(len()-span());
+const time=n=>{const s=A?n/A.sr:0;return Math.floor(s/60)+':'+(s%60).toFixed(2).padStart(5,'0')};
+
+$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;stop();say('Reading file…');
+ try{const raw=await f.arrayBuffer(),b=await decode(raw);tags=id3(raw);
+  A={sr:b.sampleRate,ch:[...Array(Math.min(2,b.numberOfChannels))].map((_,i)=>b.getChannelData(i).slice())};
+  name=f.name.replace(/\.[^.]+$/,'');$('fname').value=name+'-edited';sel=[0,0];undo=[];redo=[];gaps=[];zoom=1;off=0;say('');suggest();draw()}
+ catch(x){say(`Couldn’t import ${f.name} (${f.size} bytes): ${x&&(x.message||x.name)||'decoding failed'}`)}
+ e.target.value=''};
+
+async function decode(data){
+ const run=d=>new Promise((ok,no)=>{const p=ac().decodeAudioData(d,ok,no);if(p)p.catch(no)});
+ try{return await run(data.slice(0))}
+ catch(x){const u=new Uint8Array(data);let i=0;
+  if(u[0]==73&&u[1]==68&&u[2]==51)i=10+((u[6]&127)<<21|(u[7]&127)<<14|(u[8]&127)<<7|u[9]&127);
+  while(i<u.length-1&&!(u[i]==255&&(u[i+1]&224)==224))i++;
+  if(!i||i>=u.length-1)throw x;
+  return run(data.slice(i))}
+}
+function draw(){
+ const w=cv.width=cv.clientWidth*devicePixelRatio,h=cv.height=cv.clientHeight*devicePixelRatio,css=v=>getComputedStyle(document.documentElement).getPropertyValue(v);
+ document.querySelectorAll('[data-a]').forEach(b=>b.disabled=!A||busy);
+ $('undo');$('scroll').hidden=zoom==1;
+ if(!A)return;
+ const s=start(),n=span(),x=p=>(p-s)/n*w;
+ g.fillStyle=css('--mark');g.globalAlpha=.3;g.fillRect(x(sel[0]),0,x(sel[1])-x(sel[0]),h);
+ g.fillStyle=css('--cut');g.globalAlpha=.35;gaps.forEach(([a,b])=>g.fillRect(x(a),0,x(b)-x(a),h));
+ g.globalAlpha=1;g.fillStyle=css('--wave');
+ const d=A.ch[0],step=n/w;
+ for(let i=0;i<w;i++){let lo=0,hi=0,a=Math.floor(s+i*step),b=Math.min(d.length,Math.ceil(a+step));
+  for(let j=a,k=Math.max(1,step/200|0);j<b;j+=k){if(d[j]<lo)lo=d[j];if(d[j]>hi)hi=d[j]}
+  g.fillRect(i,(1-hi)*h/2,1,Math.max(1,(hi-lo)*h/2))}
+ g.fillStyle=css('--ink');const p=src?from+(ac().currentTime-t0)*A.sr:sel[0];g.fillRect(x(p),0,2*devicePixelRatio,h);
+ $('info').textContent=sel[1]>sel[0]?`Selected ${time(sel[0])} to ${time(sel[1])} of ${time(len())}`:`Cursor ${time(sel[0])} of ${time(len())}`;
+}
+const at=e=>{const r=cv.getBoundingClientRect();return Math.round(Math.max(0,Math.min(len(),start()+(e.clientX-r.left)/r.width*span())))};
+let anchor=null;
+cv.onpointerdown=e=>{if(!A||busy)return;stop();cv.setPointerCapture(e.pointerId);anchor=at(e);sel=[anchor,anchor];draw()};
+cv.onpointermove=e=>{if(anchor===null)return;const p=at(e);sel=[Math.min(p,anchor),Math.max(p,anchor)];draw()};
+cv.onpointerup=cv.onpointercancel=()=>anchor=null;
+$('scroll').oninput=e=>{off=e.target.value/1000;draw()};
+
+function buffer(){const b=ac().createBuffer(A.ch.length,Math.max(1,len()),A.sr);A.ch.forEach((c,i)=>b.getChannelData(i).set(c));return b}
+function stop(){if(src){src.onended=null;src.stop();src=null}document.querySelector('[data-a=play]').textContent='Play'}
+function play(){if(src){stop();return draw()}ac().resume();src=ac().createBufferSource();src.buffer=buffer();src.connect(ctx.destination);
+ from=sel[0]<len()?sel[0]:0;const end=sel[1]>sel[0]?sel[1]:len();t0=ctx.currentTime;
+ src.onended=()=>{stop();draw()};src.start(0,from/A.sr,(end-from)/A.sr);
+ document.querySelector('[data-a=play]').textContent='Stop';(function tick(){if(src){draw();requestAnimationFrame(tick)}})()}
+
+function commit(ch){undo.push(A);if(undo.length>15)undo.shift();redo=[];A={sr:A.sr,ch};gaps=[];sel=sel.map(v=>Math.min(v,ch[0].length))}
+function join(parts){const o=new Float32Array(parts.reduce((s,p)=>s+p.length,0));let i=0;for(const p of parts){o.set(p,i);i+=p.length}return o}
+const replace=(ins,a,b)=>commit(A.ch.map((c,i)=>join([c.subarray(0,a),ins?ins[i]||ins[0]:new Float32Array(0),c.subarray(b)])));
+function fx(fn){let[a,b]=sel;if(a==b){a=0;b=len()}commit(A.ch.map(c=>{const o=c.slice();fn(o.subarray(a,b));return o}))}
+const gain=k=>fx(d=>d.forEach((v,i)=>d[i]=Math.max(-1,Math.min(1,v*k))));
+
+function findGaps(){const lim=10**($('th').value/20),win=Math.round(A.sr*.01),min=$('min').value*A.sr,pad=Math.round($('pad').value*A.sr),out=[];let q=null;
+ for(let i=0;i<len()+win;i+=win){let loud=i>=len();
+  for(const c of A.ch)for(let j=i;j<Math.min(i+win,len())&&!loud;j++)if(Math.abs(c[j])>lim)loud=true;
+  if(!loud){if(q===null)q=i}else if(q!==null){const e=Math.min(i,len());if(e-q>=min){const a=q?q+pad:0,b=e<len()?e-pad:e;if(b>a)out.push([a,b])}q=null}}
+ return out}
+
+const acts={
+ play,all:()=>sel=[0,len()],
+ zin:()=>{const m=(sel[0]+sel[1])/2;zoom=Math.min(64,zoom*2);off=Math.max(0,Math.min(1,(m-span()/2)/(len()-span())));$('scroll').value=off*1000},
+ zout:()=>{zoom=Math.max(1,zoom/2);if(zoom==1)off=0},
+ undo:()=>{if(undo.length){redo.push(A);A=undo.pop();sel=[0,0];gaps=[]}},
+ redo:()=>{if(redo.length){undo.push(A);A=redo.pop();sel=[0,0];gaps=[]}},
+ copy:()=>{clip={sr:A.sr,ch:A.ch.map(c=>c.slice(...sel))};say('Copied.')},
+ cut:()=>{acts.copy();acts.del();say('Cut.')},
+ del:()=>{const[a,b]=sel;replace(null,a,b);sel=[a,a]},
+ paste:()=>{if(!clip)return say('Copy or cut something first.');let c=clip.ch;if(clip.sr!=A.sr)return say('Clip has a different sample rate.');const a=sel[0];replace(c,a,sel[1]);sel=[a,a+c[0].length]},
+ trim:()=>{commit(A.ch.map(c=>c.slice(...sel)));sel=[0,0];zoom=1;off=0},
+ mute:()=>gain(0),
+ fin:()=>fx(d=>d.forEach((v,i)=>d[i]=v*i/d.length)),
+ fout:()=>fx(d=>d.forEach((v,i)=>d[i]=v*(1-i/d.length))),
+ norm:()=>{let[a,b]=sel;if(a==b){a=0;b=len()}let p=0;for(const c of A.ch)for(let i=a;i<b;i++)p=Math.max(p,Math.abs(c[i]));if(p)gain(.98/p)},
+ up:()=>gain(1.26),down:()=>gain(.794),rev:()=>fx(d=>d.reverse()),
+ find:()=>{gaps=findGaps();const s=gaps.reduce((t,[a,b])=>t+b-a,0);say(gaps.length?`${gaps.length} gaps marked in red, ${(s/A.sr).toFixed(1)} s in total.`:'No gaps found. Raise the silence level or shorten the gap length.')},
+ gaps:()=>{const list=findGaps();if(!list.length)return acts.find();let last=0;const keep=[];for(const[a,b]of list){keep.push([last,a]);last=b}keep.push([last,len()]);
+  if(keep.every(([a,b])=>a==b))return say('The whole file is below the silence level. Lower it and try again.');
+  const before=len();commit(A.ch.map(c=>join(keep.map(([a,b])=>c.subarray(a,b)))));sel=[0,0];zoom=1;off=0;say(`Removed ${list.length} gaps, ${((before-len())/A.sr).toFixed(1)} s shorter. Undo restores them.`)},
+ export:doExport
+};
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{const a=b.dataset.a;if(!['play','zin','zout','copy','all'].includes(a))stop();
+ if(['cut','copy','del','trim'].includes(a)&&sel[0]==sel[1])return say('Drag on the waveform to select first.');
+ if(a=='trim'||a=='del'||a=='cut'){if(sel[1]-sel[0]>=len())return say('That would remove everything.')}
+ if(!['export','find','gaps'].includes(a))say('');await acts[a]();draw()});
+
+const pcm=v=>Math.max(-32768,Math.min(32767,v*32767|0));
+function wav(aiff){const n=len(),c=A.ch.length,h=aiff?54:44,v=new DataView(new ArrayBuffer(h+n*c*2)),le=!aiff,
+ s=(o,t)=>[...t].forEach((x,i)=>v.setUint8(o+i,x.charCodeAt(0))),u=(o,x)=>v.setUint32(o,x,le),w=(o,x)=>v.setUint16(o,x,le);
+ if(aiff){s(0,'FORM');u(4,v.byteLength-8);s(8,'AIFFCOMM');u(16,18);w(20,c);u(22,n);w(26,16);
+  const e=Math.floor(Math.log2(A.sr));w(28,16383+e);u(30,(A.sr*2**(31-e))>>>0);u(34,0);s(38,'SSND');u(42,n*c*2+8)}
+ else{s(0,'RIFF');u(4,v.byteLength-8);s(8,'WAVEfmt ');u(16,16);w(20,1);w(22,c);u(24,A.sr);u(28,A.sr*c*2);w(32,c*2);w(34,16);s(36,'data');u(40,n*c*2)}
+ for(let i=0,o=h;i<n;i++)for(let k=0;k<c;k++,o+=2)v.setInt16(o,pcm(A.ch[k][i]),le);
+ return new Blob([v])}
+async function mp3(){if(!window.lamejs)throw Error('The MP3 encoder didn’t load.');const enc=new lamejs.Mp3Encoder(A.ch.length,A.sr,192),out=[];
+ for(let i=0;i<len();i+=1152){out.push(enc.encodeBuffer(...A.ch.map(c=>Int16Array.from(c.subarray(i,i+1152),pcm))));
+  if(i%(1152*200)==0){say(`Encoding MP3… ${i/len()*100|0}%`);await new Promise(r=>setTimeout(r))}}
+ out.push(enc.flush());return new Blob(out)}
+function record(type){return new Promise((res,rej)=>{ac().resume();const d=ctx.createMediaStreamDestination(),s=ctx.createBufferSource(),r=new MediaRecorder(d.stream,{mimeType:type,audioBitsPerSecond:192000}),parts=[];
+ s.buffer=buffer();s.connect(d);r.ondataavailable=e=>parts.push(e.data);r.onstop=()=>res(new Blob(parts));r.onerror=rej;s.onended=()=>r.stop();
+ say(`Encoding in real time, about ${Math.ceil(len()/A.sr)} s. Keep this page open.`);r.start();s.start()})}
+function crc(b){let c=-1;for(const x of b){c^=x;for(let k=0;k<8;k++)c=c>>>1^(0xEDB88320&-(c&1))}return~c>>>0}
+async function zip(file,blob){const d=new Uint8Array(await blob.arrayBuffer()),f=new TextEncoder().encode(file),sum=crc(d),
+ rec=(size,vals)=>{const v=new DataView(new ArrayBuffer(size));vals.forEach(([o,x,b])=>b==2?v.setUint16(o,x,true):v.setUint32(o,x,true));return v},
+ l=rec(30,[[0,0x04034b50],[4,20,2],[14,sum],[18,d.length],[22,d.length],[26,f.length,2]]),
+ c=rec(46,[[0,0x02014b50],[4,20,2],[6,20,2],[16,sum],[20,d.length],[24,d.length],[28,f.length,2]]),
+ e=rec(22,[[0,0x06054b50],[8,1,2],[10,1,2],[12,46+f.length],[16,30+f.length+d.length]]);
+ return new Blob([l,f,d,c,f,e])}
+
+const rec={m4a:'audio/mp4',webm:'audio/webm',ogg:'audio/ogg'};
+const opts=[['mp3','MP3'],['wav','WAV'],['aiff','AIFF']];
+for(const k in rec)if(window.MediaRecorder&&MediaRecorder.isTypeSupported(rec[k]))opts.push([k,{m4a:'M4A',webm:'WebM',ogg:'OGG'}[k]]);
+const dl=window.claude?.use?claude.use('downloads'):Promise.resolve(null);
+opts.forEach(([v,t])=>$('fmt').add(new Option(['wav','aiff','ogg'].includes(v)?t+' (in a ZIP)':t,v)));
+
+let tags={};
+function id3(buf){const u=new Uint8Array(buf),out={};if(u.length<10||u[0]!=73||u[1]!=68||u[2]!=51||u[3]<3)return out;
+ const num=(i,s)=>((u[i]<<s*3)|(u[i+1]<<s*2)|(u[i+2]<<s)|u[i+3])>>>0,end=Math.min(u.length,10+num(6,7));
+ for(let i=10;i+10<end&&u[i];){const id=String.fromCharCode(...u.subarray(i,i+4)),n=num(i+4,u[3]==4?7:8);if(!n||i+10+n>end)break;
+  if(id=='TIT2'||id=='TPE1')out[id]=new TextDecoder(['latin1','utf-16','utf-16be','utf-8'][u[i+10]]||'utf-8').decode(u.subarray(i+11,i+10+n)).replace(/\0/g,'').trim();
+  i+=10+n}
+ return out}
+function suggest(){$('sug').textContent='';if(!A)return;
+ const clean=t=>t.replace(/[\\/:*?"<>|]/g,'').trim().slice(0,60),d=new Date(),day=[d.getFullYear(),d.getMonth()+1,d.getDate()].map(v=>String(v).padStart(2,'0')).join('-');
+ const quiet=findGaps().reduce((t,[a,b])=>t+b-a,0)/len(),kind=quiet>.15?'Voice recording':'Music',secs=Math.round(len()/A.sr),dur=secs<60?secs+'s':Math.round(secs/60)+'min';
+ const list=[`eleven ${day}`,tags.TIT2&&(tags.TPE1?tags.TPE1+' - ':'')+tags.TIT2,`${kind} ${day}`,`${name} (${dur})`,`${secs<30?'Short clip':kind} ${dur}`,name+'-edited'];
+ for(const t of new Set(list.filter(Boolean).map(clean))){const b=document.createElement('button');b.textContent=t;b.onclick=()=>$('fname').value=t;$('sug').append(b)}}
+$('clr').onclick=()=>{$('fname').value='';suggest();$('fname').focus()};
+
+async function doExport(){const f=$('fmt').value;busy=true;draw();
+ try{let blob=f=='mp3'?await mp3():f=='wav'?wav():f=='aiff'?wav(true):await record(rec[f]),base=$('fname').value.replace(/[\\/:*?"<>|]/g,'').trim().replace(/\.(mp3|wav|aiff|m4a|webm|ogg|zip)$/i,'')||name+'-edited',file=base+'.'+f;
+  const d=await dl;
+  if(['wav','aiff','ogg'].includes(f)){blob=await zip(file,blob);file=base+'.zip'}
+  if(d)await d.save({filename:file,data:blob});
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=file;a.click()}
+  say('Exported '+file)}
+ catch(x){say(x.code=='declined'?'Export cancelled.':'Export failed: '+(x.message||'try another format.'))}
+ busy=false}
+
+for(const[i,o]of[['th','tv'],['min','mv'],['pad','pv']]){const f=()=>{$(o).textContent=$(i).value;gaps=[];if(A)draw()};$(i).oninput=f;f()}
+addEventListener('resize',draw);matchMedia('(prefers-color-scheme:dark)').onchange=draw;draw();
+</script></body></html>
